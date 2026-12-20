@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: kulmi-mediadock
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: MEDIA_USERNAME
+        sync: false
+      - key: MEDIA_PASSWORD
+        sync: false

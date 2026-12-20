@@ -1,0 +1,9 @@
+.git
+.venv
+myenv
+__pycache__
+**/__pycache__
+*.zip
+.env
+.env.*
+tests
