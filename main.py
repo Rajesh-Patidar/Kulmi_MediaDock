@@ -1,14 +1,13 @@
 """Thin HTTP layer. One form POST per operation, no database or persistent state."""
 import os
-import base64
-import secrets
+from collections import deque
 import re
 from contextlib import asynccontextmanager
 from safe_proxy import ConnectProxy
 import time
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, parse_qs, urlencode, urlunsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -52,13 +51,10 @@ CLOUD_HOSTS = configured_hosts(
 async def lifespan(app):
     proxy = None
     if CLOUD:
-        if not os.getenv("MEDIA_USERNAME", "").strip():
-            raise RuntimeError("MEDIA_USERNAME is missing.")
-        if len(os.getenv("MEDIA_PASSWORD", "")) < 16:
-            raise RuntimeError("MEDIA_PASSWORD must be at least 16 characters.")
         if not CLOUD_HOSTS:
             raise RuntimeError("Set MEDIA_ALLOWED_HOSTS to your Render hostname.")
-        print(f"Render mode enabled. Allowed hosts: {sorted(CLOUD_HOSTS)!r}", flush=True)
+        print(f"Public Render mode enabled. Allowed hosts: {sorted(CLOUD_HOSTS)!r}", flush=True)
+        print("Supported public media links enabled. No login required.", flush=True)
         proxy = ConnectProxy()
         await proxy.start()
     try:
@@ -67,7 +63,7 @@ async def lifespan(app):
         if proxy:
             await proxy.close()
 
-app = FastAPI(title="Kulmi MediaDock", version="5.2", lifespan=lifespan)
+app = FastAPI(title="Kulmi MediaDock", version="5.4-public", lifespan=lifespan)
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver"} | configured_hosts(
     os.getenv("MEDIA_ALLOWED_HOSTS", "")
 )
@@ -97,16 +93,79 @@ app.add_middleware(JobLimit)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
-def authenticated(value):
-    try:
-        scheme, encoded = value.split(" ", 1)
-        if scheme.lower() != "basic":
-            return False
-        supplied = base64.b64decode(encoded, validate=True)
-    except (ValueError, UnicodeError):
-        return False
-    expected = (os.getenv("MEDIA_USERNAME", "") + ":" + os.getenv("MEDIA_PASSWORD", "")).encode()
-    return secrets.compare_digest(supplied, expected)
+# No per-video environment list is needed. Public requests accept recognized
+# media permalink patterns on exact known platform hosts, not generic pages,
+# redirects or arbitrary domains. Tracking query parameters are discarded.
+# The existing CONNECT proxy checks public DNS destinations for media traffic.
+# It is not kernel-level network isolation.
+PUBLIC_MEDIA_PATHS = (
+    ({"youtu.be"}, r"/[A-Za-z0-9_-]{11}/?", None),
+    ({"youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"},
+     r"/(?:shorts|embed|live)/[A-Za-z0-9_-]{11}/?", None),
+    ({"youtube.com", "www.youtube.com", "m.youtube.com"}, r"/watch/?", ("v", r"[A-Za-z0-9_-]{11}")),
+    ({"instagram.com", "www.instagram.com", "m.instagram.com"}, r"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?", None),
+    ({"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com"},
+     r"/watch/?", ("v", r"[0-9]+")),
+    ({"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com"},
+     r"/(?:reel/[0-9]+|[A-Za-z0-9_.-]+/videos/[0-9]+|share/(?:r|v)/[A-Za-z0-9_-]+)/?", None),
+    ({"fb.watch"}, r"/[A-Za-z0-9_-]+/?", None),
+    ({"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"},
+     r"/(?:[A-Za-z0-9_]+/status|i/web/status)/[0-9]+(?:/video/[0-9]+)?/?", None),
+    ({"tiktok.com", "www.tiktok.com", "m.tiktok.com"},
+     r"/@[A-Za-z0-9_.-]+/video/[0-9]+/?", None),
+    ({"vm.tiktok.com", "vt.tiktok.com"}, r"/[A-Za-z0-9_-]+/?", None),
+    ({"vimeo.com", "www.vimeo.com"}, r"/[0-9]+/?", None),
+    ({"dailymotion.com", "www.dailymotion.com"}, r"/(?:embed/)?video/[A-Za-z0-9_-]+/?", None),
+    ({"dai.ly"}, r"/[A-Za-z0-9_-]+/?", None),
+    ({"reddit.com", "www.reddit.com", "old.reddit.com"},
+     r"/(?:r/[A-Za-z0-9_]+/)?comments/[A-Za-z0-9]+(?:/[A-Za-z0-9_-]+)?/?", None),
+    ({"redd.it"}, r"/[A-Za-z0-9]+/?", None),
+    ({"archive.org", "www.archive.org"}, r"/details/[A-Za-z0-9_-][A-Za-z0-9_.-]*/?", None),
+)
+
+
+def public_media_url(value):
+    parsed = urlsplit(value)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or parsed.port not in (None, 443):
+        raise HTTPException(400, "Use an HTTPS media link.")
+    for hosts, pattern, query_rule in PUBLIC_MEDIA_PATHS:
+        if host not in hosts or not re.fullmatch(pattern, parsed.path):
+            continue
+        clean_query = ""
+        if query_rule:
+            key, value_pattern = query_rule
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)
+            except ValueError:
+                break
+            values = params.get(key, [])
+            if len(values) != 1 or not re.fullmatch(value_pattern, values[0]):
+                break
+            clean_query = urlencode({key: values[0]})
+        return urlunsplit(("https", host, parsed.path, clean_query, ""))
+    raise HTTPException(400, "Paste a direct public video or audio permalink from a supported platform.")
+
+
+# In-memory global timestamps only. No media URL, user identifier, IP, history
+# or database is stored. A single worker makes these limits process-wide.
+PREVIEW_EVENTS = deque()
+DOWNLOAD_EVENTS = deque()
+
+def public_quota(download=False):
+    if not CLOUD:
+        return
+    now = time.monotonic()
+    events = DOWNLOAD_EVENTS if download else PREVIEW_EVENTS
+    window = 3600 if download else 600
+    maximum = 4 if download else 12
+    while events and now - events[0] >= window:
+        events.popleft()
+    if len(events) >= maximum:
+        retry = max(1, int(window - (now - events[0])) + 1)
+        raise HTTPException(429, "Public download service limit reached. Please try again later.",
+                            headers={"Retry-After": str(retry), "Cache-Control": "no-store"})
+    events.append(now)
 
 
 @app.get("/healthz", include_in_schema=False)
@@ -171,9 +230,6 @@ async def local_only(request: Request, call_next):
             return JSONResponse({"detail": "Cross-site request is not allowed."}, status_code=403,
                                 headers={"Cache-Control": "no-store"})
     if CLOUD:
-        if not authenticated(request.headers.get("authorization", "")):
-            return JSONResponse({"detail": "Login required."}, status_code=401,
-                                headers={"WWW-Authenticate": 'Basic realm="Kulmi MediaDock", charset="UTF-8"', "Cache-Control": "no-store"})
         if request.method == "POST":
             try:
                 length = int(request.headers.get("content-length", "-1"))
@@ -187,13 +243,19 @@ async def local_only(request: Request, call_next):
     return response
 
 
-def validated_url(url, authorized):
+def validated_url(url, authorized, playlist=False, download=False):
     if not authorized:
         raise HTTPException(400, "Confirm that you have permission to download this media.")
     try:
-        return media.validate_url(url)
+        valid_url, platform = media.validate_url(url)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    if CLOUD:
+        valid_url = public_media_url(valid_url)
+        if playlist:
+            raise HTTPException(400, "Public Render mode supports individual media, not playlists.")
+        public_quota(download)
+    return valid_url, platform
 
 
 @app.get("/")
@@ -203,7 +265,7 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {**media.check_tools(), "video_formats": media.VIDEO_FORMATS, "audio_formats": media.AUDIO_FORMATS, "playlist_limit": media.PLAYLIST_LIMIT, "render_mode": CLOUD}
+    return {**media.check_tools(), "video_formats": media.VIDEO_FORMATS, "audio_formats": media.AUDIO_FORMATS, "playlist_limit": media.PLAYLIST_LIMIT, "render_mode": CLOUD, "public_mode": CLOUD}
 
 
 @app.post("/api/preview")
@@ -212,7 +274,7 @@ async def preview(
     authorized: Annotated[bool, Form()] = False,
     playlist: Annotated[bool, Form()] = False,
 ):
-    url, platform = validated_url(url, authorized)
+    url, platform = validated_url(url, authorized, playlist=playlist)
     if not media.check_tools()["yt_dlp"]:
         raise HTTPException(503, "Install yt-dlp using requirements.txt.")
     try:
@@ -239,7 +301,7 @@ async def download(
     authorized: Annotated[bool, Form()] = False,
     playlist: Annotated[bool, Form()] = False,
 ):
-    url, _ = validated_url(url, authorized)
+    url, _ = validated_url(url, authorized, playlist=playlist, download=True)
     if format not in media.VIDEO_FORMATS and format not in media.AUDIO_FORMATS:
         raise HTTPException(400, "Invalid output format.")
     valid = (quality == "best" or (quality.isascii() and quality.isdigit() and 0 < int(quality) <= 10000)) if format in media.VIDEO_FORMATS else quality in media.AUDIO_QUALITY
