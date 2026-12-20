@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kulmi MediaDock</title><link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script></head>
+<body>
+<header class="site-header"><div class="header-inner"><a class="brand" href="/" aria-label="Kulmi MediaDock home">Kulmi MediaDock</a></div></header>
+<main>
+<section class="panel">
+<h1>Download video or audio</h1>
+<p class="description">Paste a media link and confirm permission to detect available quality.</p>
+<form id="media-form" action="/api/download" method="post" target="download-frame">
+<label for="url">Media URL</label>
+<div class="url-row"><input type="url" id="url" name="url" placeholder="Paste video or audio link" required maxlength="2048" autocomplete="off"><button id="preview" type="button" class="secondary">Preview</button></div>
+<p class="platforms">YouTube · Instagram · Facebook · X · TikTok · Vimeo · Reddit · more</p>
+<div id="preview-box" class="preview" hidden></div>
+<label>Media type</label>
+<div class="tabs" role="group" aria-label="Media type"><button type="button" id="video" aria-pressed="true">Video</button><button type="button" id="audio" aria-pressed="false">Audio</button></div>
+<div class="fields"><div><label for="format">Format</label><select id="format" name="format"></select></div><div><label for="quality">Quality</label><select id="quality" name="quality"></select></div></div>
+<div class="options"><label class="check"><input type="checkbox" id="playlist" name="playlist" value="true"> Download playlist as ZIP (up to <span id="playlist-limit">25</span> items)</label><label class="check"><input type="checkbox" id="authorized" name="authorized" value="true" checked required> I own this content or have permission to download it.</label></div>
+<div id="message" role="status" hidden></div>
+<button type="submit" id="download" class="primary" disabled>↓ &nbsp; Download</button>
+</form>
+<p class="note" id="render-note" hidden></p>
+<p class="note">Files go directly to your browser. No media is saved on the server.</p>
+</section>
+<iframe title="Download response" name="download-frame" id="download-frame" hidden></iframe>
+</main>
+<footer class="site-footer">© 2026 @ kulmi . All rights reserved.</footer>
+</body></html>
